@@ -33,6 +33,22 @@ the destination's wall, so walking back and forth keeps its direction.
 `lumier check` validates a manifest against the library and reports every
 problem at once.
 
+A room can also grow a room for each subfolder of a folder, so that adding a
+folder is enough to add a room:
+
+```yaml
+rooms:
+  - { id: recipes, name: Recipes, children: { path: "", slideshow: false } }
+```
+
+Each direct subfolder of `path` (the room's own `path` if left out) becomes a
+room named after the folder, behind a door at the `side` end of the parent's
+wall (`right` unless told otherwise); `order` and `slideshow` apply to every
+child. Hidden folders and folders a declared room already hangs are skipped,
+so one child can still be written out by hand. A grown room's id is the
+parent's id plus a hash of the folder's path, so it keeps its URL when
+siblings come and go.
+
 ## Running it
 
 Rust 1.85 or later and Node.js are needed.

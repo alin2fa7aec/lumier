@@ -55,6 +55,37 @@ pub struct RoomDef {
     /// by the tour and offers no way to start one.
     #[serde(default = "yes")]
     pub slideshow: bool,
+    /// Hang every subfolder of a folder as a room of its own, each behind a
+    /// door from this room, so adding a folder is enough to add a room.
+    #[serde(default)]
+    pub children: Option<ChildrenDef>,
+}
+
+/// The rooms a room grows from the subfolders of one folder.
+///
+/// Only the direct subfolders become rooms, named after the folder. Hidden
+/// folders, symlinks, and folders a declared room already hangs are left out,
+/// so one child can still be written by hand when it needs to differ.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenDef {
+    /// Root-relative folder whose subfolders become rooms. Defaults to the
+    /// room's own `path`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Which end of the parent's wall the doors stand at.
+    #[serde(default = "right")]
+    pub side: Side,
+    /// How each child room's pictures are ordered.
+    #[serde(default)]
+    pub order: Order,
+    /// Whether the slideshow plays the child rooms.
+    #[serde(default = "yes")]
+    pub slideshow: bool,
+}
+
+fn right() -> Side {
+    Side::Right
 }
 
 /// How a room's pictures are ordered.
@@ -201,6 +232,32 @@ doors:
         .unwrap();
         assert!(!manifest.rooms[0].slideshow);
         assert!(manifest.rooms[1].slideshow);
+    }
+
+    #[test]
+    fn reads_children_with_defaults() {
+        let manifest = Manifest::parse(
+            "version: 1\nentrance: a\n\
+             rooms: [{id: a, name: A, children: {path: \"\", slideshow: false}}, \
+                     {id: b, name: B, path: b, children: {side: left, order: taken}}]\n",
+        )
+        .unwrap();
+        let a = manifest.rooms[0].children.as_ref().unwrap();
+        assert_eq!(a.path.as_deref(), Some(""));
+        assert_eq!(a.side, Side::Right);
+        assert_eq!(a.order, Order::Name);
+        assert!(!a.slideshow);
+        let b = manifest.rooms[1].children.as_ref().unwrap();
+        assert_eq!(b.path, None);
+        assert_eq!(b.side, Side::Left);
+        assert_eq!(b.order, Order::Taken);
+        assert!(b.slideshow);
+        assert!(
+            Manifest::parse(
+                "version: 1\nentrance: a\nrooms: [{id: a, name: A, children: {path: x, name: y}}]\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

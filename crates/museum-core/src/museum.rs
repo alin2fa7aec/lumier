@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::library;
-use crate::manifest::{Manifest, Order, SUPPORTED_VERSION, Side};
+use crate::manifest::{DoorDef, Manifest, Order, SUPPORTED_VERSION, Side};
 use crate::path as libpath;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -100,18 +100,19 @@ pub fn build(manifest: &Manifest, root: &Path) -> Result<Validated, Vec<String>>
     let mut rooms: Vec<Room> = Vec::with_capacity(manifest.rooms.len());
     let mut by_id: HashMap<String, usize> = HashMap::new();
 
-    for definition in &manifest.rooms {
-        if let Some(bad) = invalid_id_reason(&definition.id) {
-            errors.push(format!("room id {:?}: {bad}", definition.id));
+    let mut declare = |room: Room, errors: &mut Vec<String>| {
+        if let Some(bad) = invalid_id_reason(&room.id) {
+            errors.push(format!("room id {:?}: {bad}", room.id));
         }
-        if by_id.contains_key(&definition.id) {
-            errors.push(format!(
-                "room id {:?} is declared more than once",
-                definition.id
-            ));
-            continue;
+        if by_id.contains_key(&room.id) {
+            errors.push(format!("room id {:?} is declared more than once", room.id));
+            return;
         }
+        by_id.insert(room.id.clone(), rooms.len());
+        rooms.push(room);
+    };
 
+    for definition in &manifest.rooms {
         if let Some(rel_path) = &definition.path {
             match libpath::resolve(root, rel_path) {
                 Ok(resolved) if !resolved.is_dir() => errors.push(format!(
@@ -123,15 +124,78 @@ pub fn build(manifest: &Manifest, root: &Path) -> Result<Validated, Vec<String>>
             }
         }
 
-        by_id.insert(definition.id.clone(), rooms.len());
-        rooms.push(Room {
-            id: definition.id.clone(),
-            name: definition.name.clone(),
-            rel_path: definition.path.clone(),
-            order: definition.order,
-            slideshow: definition.slideshow,
-            doors: Doors::default(),
-        });
+        declare(
+            Room {
+                id: definition.id.clone(),
+                name: definition.name.clone(),
+                rel_path: definition.path.clone(),
+                order: definition.order,
+                slideshow: definition.slideshow,
+                doors: Doors::default(),
+            },
+            &mut errors,
+        );
+    }
+
+    // --- children ----------------------------------------------------------
+    // Grown only once every declared room is known, so a folder that a
+    // declared room hangs stays that room's rather than gaining a twin.
+    let declared: HashSet<String> = manifest
+        .rooms
+        .iter()
+        .filter_map(|definition| definition.path.clone())
+        .collect();
+    let mut grown_doors: Vec<DoorDef> = Vec::new();
+
+    for definition in &manifest.rooms {
+        let Some(children) = &definition.children else {
+            continue;
+        };
+        let Some(parent_path) = children.path.as_ref().or(definition.path.as_ref()) else {
+            errors.push(format!(
+                "room {:?}: children needs a path, as the room hangs no folder",
+                definition.id
+            ));
+            continue;
+        };
+        let parent_path = parent_path.trim_end_matches('/');
+        let names = match child_folders(root, parent_path) {
+            Ok(names) => names,
+            Err(error) => {
+                errors.push(format!("room {:?}: children: {error}", definition.id));
+                continue;
+            }
+        };
+
+        for name in names {
+            let rel_path = if parent_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            if declared.contains(&rel_path) {
+                continue;
+            }
+            let id = child_id(&definition.id, &rel_path);
+            declare(
+                Room {
+                    id: id.clone(),
+                    name,
+                    rel_path: Some(rel_path),
+                    order: children.order,
+                    slideshow: children.slideshow,
+                    doors: Doors::default(),
+                },
+                &mut errors,
+            );
+            grown_doors.push(DoorDef {
+                from: definition.id.clone(),
+                to: id,
+                side: children.side,
+                label: None,
+                reciprocal: true,
+            });
+        }
     }
 
     if !by_id.contains_key(&manifest.entrance) {
@@ -147,7 +211,7 @@ pub fn build(manifest: &Manifest, root: &Path) -> Result<Validated, Vec<String>>
     let mut hung: HashSet<(String, String)> = HashSet::new();
     let mut warnings = Vec::new();
 
-    for door in &manifest.doors {
+    for door in manifest.doors.iter().chain(&grown_doors) {
         let mut dangling = false;
         for (role, id) in [("from", &door.from), ("to", &door.to)] {
             if !by_id.contains_key(id) {
@@ -231,6 +295,44 @@ fn invalid_id_reason(id: &str) -> Option<&'static str> {
         return Some("may only contain lowercase letters, digits, `_` and `-`");
     }
     None
+}
+
+/// The subfolders of `rel_path` that become rooms, in natural name order so
+/// the doors line up the way a file browser lists the folders.
+fn child_folders(root: &Path, rel_path: &str) -> Result<Vec<String>, String> {
+    let dir = libpath::resolve(root, rel_path).map_err(|error| error.to_string())?;
+    let read =
+        std::fs::read_dir(&dir).map_err(|error| format!("cannot read {rel_path:?}: {error}"))?;
+    let mut names = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|error| format!("cannot read {rel_path:?}: {error}"))?;
+        // `file_type` does not follow symlinks, so a link never grows a room;
+        // the scan would refuse what it points at anyway if it left the root.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        // A name that is not UTF-8 cannot be a room name; `unclaimed_folders`
+        // passes over it too.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        names.push(name);
+    }
+    names.sort_by(|a, b| natord::compare_ignore_case(a, b));
+    Ok(names)
+}
+
+/// A grown room's id: the parent's id and a hash of the folder's path.
+///
+/// Folder names are free text and ids may not be, and numbering the children
+/// would renumber every later sibling when a folder is added, moving rooms to
+/// new URLs. A hash of the path stays put until the folder itself is renamed.
+fn child_id(parent: &str, rel_path: &str) -> String {
+    let digest = blake3::hash(rel_path.as_bytes()).to_hex();
+    format!("{parent}-{}", &digest[..8])
 }
 
 /// Rooms the visitor can never walk to. A door is one-way unless reciprocal,
@@ -488,6 +590,101 @@ mod tests {
         );
         let warnings = result.unwrap().warnings.join("\n");
         assert!(warnings.contains("both hang"), "{warnings}");
+    }
+
+    #[test]
+    fn grows_a_room_behind_a_door_for_each_subfolder() {
+        let (_dir, result) = build_in(
+            &["魚", "肉", "img10", "img2"],
+            "version: 1\nentrance: hub\n\
+             rooms: [{id: hub, name: Hub, children: {path: \"\", slideshow: false, order: taken}}]\n",
+        );
+        let validated = result.unwrap();
+        assert!(validated.warnings.is_empty(), "{:?}", validated.warnings);
+
+        let hub = validated.museum.room("hub").unwrap();
+        let names: Vec<&str> = hub.doors.right.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["img2", "img10", "肉", "魚"]);
+        assert!(hub.doors.left.is_empty());
+
+        let fish = validated.museum.room(&child_id("hub", "魚")).unwrap();
+        assert_eq!(fish.name, "魚");
+        assert_eq!(fish.rel_path.as_deref(), Some("魚"));
+        assert_eq!(fish.order, Order::Taken);
+        assert!(!fish.slideshow);
+        assert_eq!(fish.doors.left[0].to, "hub");
+        assert!(invalid_id_reason(&fish.id).is_none(), "{}", fish.id);
+    }
+
+    #[test]
+    fn a_grown_id_does_not_depend_on_the_siblings() {
+        let yaml =
+            "version: 1\nentrance: hub\nrooms: [{id: hub, name: Hub, children: {path: \"\"}}]\n";
+        let (_a, before) = build_in(&["b"], yaml);
+        let (_b, after) = build_in(&["a", "b", "c"], yaml);
+        let id = |validated: &Validated| {
+            validated
+                .museum
+                .rooms()
+                .iter()
+                .find(|room| room.name == "b")
+                .unwrap()
+                .id
+                .clone()
+        };
+        assert_eq!(id(&before.unwrap()), id(&after.unwrap()));
+    }
+
+    #[test]
+    fn children_default_to_the_rooms_own_folder() {
+        let (_dir, result) = build_in(
+            &["photos", "photos/sea", "photos/sea/deeper"],
+            "version: 1\nentrance: p\n\
+             rooms: [{id: p, name: P, path: photos, children: {side: left}}]\n",
+        );
+        let validated = result.unwrap();
+        let p = validated.museum.room("p").unwrap();
+        assert_eq!(p.doors.left.len(), 1);
+        let sea = validated.museum.room(&p.doors.left[0].to).unwrap();
+        assert_eq!(sea.rel_path.as_deref(), Some("photos/sea"));
+        assert_eq!(sea.doors.right[0].to, "p");
+        // Only one level grows; a folder further down is still reported.
+        let warnings = validated.warnings.join("\n");
+        assert!(
+            warnings.contains("photos/sea/deeper holds images"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn leaves_hidden_folders_and_declared_ones_alone() {
+        let (_dir, result) = build_in(
+            &["hand", "grown", ".lumier"],
+            "version: 1\nentrance: hub\n\
+             rooms: [{id: hub, name: Hub, children: {path: \"\"}}, \
+                     {id: hand, name: By Hand, path: hand}]\n\
+             doors: [{from: hub, to: hand, side: left}]\n",
+        );
+        let validated = result.unwrap();
+        let hub = validated.museum.room("hub").unwrap();
+        let grown: Vec<&str> = hub.doors.right.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(grown, ["grown"]);
+        assert_eq!(validated.museum.rooms().len(), 3);
+        // The hidden folder is unhung on purpose, so it is reported as before.
+        let warnings = validated.warnings.join("\n");
+        assert!(warnings.contains(".lumier holds images"), "{warnings}");
+    }
+
+    #[test]
+    fn children_need_a_folder() {
+        let (_dir, result) = build_in(
+            &["a"],
+            "version: 1\nentrance: hub\n\
+             rooms: [{id: hub, name: Hub, children: {}}, {id: x, name: X, children: {path: nowhere}}]\n",
+        );
+        let joined = result.unwrap_err().join("\n");
+        assert!(joined.contains("children needs a path"), "{joined}");
+        assert!(joined.contains("\"x\": children"), "{joined}");
     }
 
     #[test]
